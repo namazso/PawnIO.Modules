@@ -306,8 +306,8 @@ NTSTATUS:i801_wait_intr(&hststs, size)
 
     // 10 start bits (start + slave address + rd/wr + ack)
     // 9 bits per byte (byte + ack)
-    // Allow one more clock for the stop bit before the first status check.
-    microsleep_before_first_poll((10 + (9 * size)) * clock_us, clock_us);
+    // 1 stop bit before the first completion check
+    microsleep_long((11 + (9 * size)) * clock_us);
     for (;;) {
         virtual_read_byte(SMBHSTSTS, hststs);
 
@@ -316,6 +316,7 @@ NTSTATUS:i801_wait_intr(&hststs, size)
             hststs &= STATUS_ERROR_FLAGS;
             return STATUS_SUCCESS;
         }
+
         if (get_tick_count() >= deadline)
             break;
         microsleep_short(clock_us);

@@ -49,20 +49,20 @@
 #define I2C_SMBUS_BLOCK_PROC_CALL   7		/* SMBus 2.0 */
 #define I2C_SMBUS_I2C_BLOCK_DATA    8
 
-/* I801 SMBus address offsets */
-#define SMBHSTSTS	(0 + i801_smba)
-#define SMBHSTCNT	(2 + i801_smba)
-#define SMBHSTCMD	(3 + i801_smba)
-#define SMBHSTADD	(4 + i801_smba)
-#define SMBHSTDAT0	(5 + i801_smba)
-#define SMBHSTDAT1	(6 + i801_smba)
-#define SMBBLKDAT	(7 + i801_smba)
-#define SMBPEC		(8 + i801_smba)		/* ICH3 and later */
-#define SMBAUXSTS	(12 + i801_smba)	/* ICH4 and later */
-#define SMBAUXCTL	(13 + i801_smba)	/* ICH4 and later */
-#define SMBSLVSTS	(16 + i801_smba)	/* ICH3 and later */
-#define SMBSLVCMD	(17 + i801_smba)	/* ICH3 and later */
-#define SMBNTFDADD	(20 + i801_smba)	/* ICH3 and later */
+/* I801 SMBus register offsets (relative to the host base, see reg_* helpers) */
+#define SMBHSTSTS	0
+#define SMBHSTCNT	2
+#define SMBHSTCMD	3
+#define SMBHSTADD	4
+#define SMBHSTDAT0	5
+#define SMBHSTDAT1	6
+#define SMBBLKDAT	7
+#define SMBPEC		8		/* ICH3 and later */
+#define SMBAUXSTS	12	/* ICH4 and later */
+#define SMBAUXCTL	13	/* ICH4 and later */
+#define SMBSLVSTS	16	/* ICH3 and later */
+#define SMBSLVCMD	17	/* ICH3 and later */
+#define SMBNTFDADD	20	/* ICH3 and later */
 
 /* PCI Address Constants */
 #define PCICMD		0x004
@@ -146,9 +146,62 @@ new pci_addresses[4][3] = [
 ];
 
 new pci_addr[3];
-new VA:i801_smba;
-new i801_io_smba = 0;
+// Access method selected at init: I/O ports (preferred) or memory-mapped BAR.
+new bool:i801_use_mmio = false;
+new VA:i801_mmio_base = NULL;    // mapped SMBMBAR, only valid when i801_use_mmio
+new i801_io_smba = 0;           // SMB_BASE I/O port base, used for transactions and identification
 new write_protection_enabled;
+
+/*
+ * Register access helpers.
+ *
+ * The i801 host registers are reachable either through legacy I/O ports
+ * (SMB_BASE, PCI cfg 0x20) or a memory-mapped BAR (SMBMBAR, PCI cfg 0x10).
+ * I/O-port access is the universally supported interface and is what BIOS,
+ * the Linux kernel's default path, and vendor tools use on client PCHs.
+ * The memory-mapped BAR is only used as a fallback for controllers that do
+ * not expose a usable I/O BAR, because on many client chipsets the BAR is
+ * present in config space but not actually functional, which made every
+ * transaction fail (manifesting as RAM/SPD no longer being detected).
+ */
+NTSTATUS:reg_read_byte(offset, &value)
+{
+    if (i801_use_mmio)
+        return virtual_read_byte(i801_mmio_base + offset, value);
+    value = io_in_byte(i801_io_smba + offset);
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS:reg_write_byte(offset, value)
+{
+    if (i801_use_mmio)
+        return virtual_write_byte(i801_mmio_base + offset, value);
+    io_out_byte(i801_io_smba + offset, value);
+    return STATUS_SUCCESS;
+}
+
+// Read a 16-bit register as two consecutive byte reads (low then high).
+//
+// The i801 word registers are adjacent byte registers (e.g. SMBHSTDAT0 low,
+// SMBHSTDAT1 high), so composing from byte reads is exact. This deliberately
+// avoids the io_in_word / virtual_read_word word natives: no shipped PawnIO
+// module exercises io_in_word, and referencing a native the installed driver
+// does not implement makes the whole module fail to load with E_INVALIDARG
+// (PawnIO binds every referenced native at load, even on unexecuted paths).
+// The superio (LpcIO) module composes words from byte reads for the same reason.
+NTSTATUS:reg_read_word(offset, &value)
+{
+    new NTSTATUS:status;
+    new lo, hi;
+    status = reg_read_byte(offset, lo);
+    if (!NT_SUCCESS(status))
+        return status;
+    status = reg_read_byte(offset + 1, hi);
+    if (!NT_SUCCESS(status))
+        return status;
+    value = (lo & 0xff) | ((hi & 0xff) << 8);
+    return STATUS_SUCCESS;
+}
 
 NTSTATUS:i801_init()
 {
@@ -184,7 +237,20 @@ NTSTATUS:i801_init()
 
     write_protection_enabled = (pci_config & SMBHSTCFG_SPD_WD) != 0;
 
-    // Get SMBus memory base address
+    // Get the SMBus I/O base address (SMB_BASE, bit 0 = 1 indicating I/O mapped).
+    // I/O-port access is preferred: it is the universally supported interface on
+    // the i801 and works on client PCHs whose memory-mapped BAR is non-functional.
+    status = pci_config_read_dword(pci_addr[0], pci_addr[1], pci_addr[2], SMB_BASE, pci_config);
+    if (NT_SUCCESS(status) && (pci_config & 0x1))
+        i801_io_smba = pci_config & 0xffe0;
+
+    if (i801_io_smba != 0) {
+        i801_use_mmio = false;
+        return STATUS_SUCCESS;
+    }
+
+    // No usable I/O BAR: fall back to the memory-mapped BAR (SMBMBAR). This is
+    // needed on controllers that expose only the memory-mapped interface.
     // Bit 0 indicates memory or IO mapping (0 indicating memory mapped)
     status = pci_config_read_qword(pci_addr[0], pci_addr[1], pci_addr[2], SMBMBAR, pci_config);
     if (!NT_SUCCESS(status) || (pci_config & 0x1))
@@ -208,23 +274,19 @@ NTSTATUS:i801_init()
         return STATUS_NOT_SUPPORTED;
 
     // Map MMIO space
-    i801_smba = io_space_map(smba_pa, SMBMBAR_SIZE);
-    if (i801_smba == NULL) {
+    i801_mmio_base = io_space_map(smba_pa, SMBMBAR_SIZE);
+    if (i801_mmio_base == NULL) {
         debug_print(''Failed to map MMIO space\n'');
         return STATUS_IO_DEVICE_ERROR;
     }
-
-    // Get SMBus IO base address to use for identification (bit 0 = 1 indicating IO mapped)
-    status = pci_config_read_dword(pci_addr[0], pci_addr[1], pci_addr[2], SMB_BASE, pci_config);
-    if (NT_SUCCESS(status) && (pci_config & 0x1))
-        i801_io_smba = pci_config & 0xffe0;
+    i801_use_mmio = true;
 
     return STATUS_SUCCESS;
 }
 
 NTSTATUS:i801_get_block_len(&len)
 {
-    virtual_read_byte(SMBHSTDAT0, len);
+    reg_read_byte(SMBHSTDAT0, len);
 
     if (len < 1 || len > I2C_SMBUS_BLOCK_MAX) {
         len = 0;
@@ -240,7 +302,7 @@ NTSTATUS:i801_check_pre()
 {
     new hststs;
 
-    virtual_read_byte(SMBHSTSTS, hststs);
+    reg_read_byte(SMBHSTSTS, hststs);
     if (hststs & SMBHSTSTS_HOST_BUSY) {
         debug_print(''SMBus is busy, can't use it!\n'');
         return STATUS_DEVICE_BUSY;
@@ -249,7 +311,7 @@ NTSTATUS:i801_check_pre()
     hststs &= STATUS_FLAGS;
     if (hststs) {
         debug_print(''Clearing status flags (%x)\n'', hststs);
-        virtual_write_byte(SMBHSTSTS, hststs);
+        reg_write_byte(SMBHSTSTS, hststs);
     }
 
     return STATUS_SUCCESS;
@@ -260,17 +322,17 @@ i801_kill() {
     // BYTE_DONE is set. A pending BYTE_DONE must be acknowledged before
     // KILL can release HOST_BUSY reliably.
     new hststs;
-    virtual_read_byte(SMBHSTSTS, hststs);
+    reg_read_byte(SMBHSTSTS, hststs);
     if (hststs & SMBHSTSTS_BYTE_DONE)
-        virtual_write_byte(SMBHSTSTS, SMBHSTSTS_BYTE_DONE);
+        reg_write_byte(SMBHSTSTS, SMBHSTSTS_BYTE_DONE);
 
     // try to stop the current command
-    virtual_write_byte(SMBHSTCNT, SMBHSTCNT_KILL);
+    reg_write_byte(SMBHSTCNT, SMBHSTCNT_KILL);
     microsleep(1000);
-    virtual_write_byte(SMBHSTCNT, 0);
+    reg_write_byte(SMBHSTCNT, 0);
 
     // Check if it worked
-    virtual_read_byte(SMBHSTSTS, hststs);
+    reg_read_byte(SMBHSTSTS, hststs);
     if ((hststs & SMBHSTSTS_HOST_BUSY) ||
         !(hststs & SMBHSTSTS_FAILED))
         debug_print(''Failed terminating the transaction\n'');
@@ -311,7 +373,7 @@ NTSTATUS:i801_wait_intr(&hststs, size)
         // Only check for result once per clock cycle
         // Also allows for 1 stop bit
         microsleep_short(clock_us);
-        virtual_read_byte(SMBHSTSTS, hststs);
+        reg_read_byte(SMBHSTSTS, hststs);
 
         if (!(hststs & SMBHSTSTS_HOST_BUSY) &&
             (hststs & (STATUS_ERROR_FLAGS | SMBHSTSTS_INTR))) {
@@ -326,14 +388,14 @@ NTSTATUS:i801_wait_intr(&hststs, size)
 NTSTATUS:i801_transaction(xact, &hststs, size)
 {
     new old_hstcnt;
-    virtual_read_byte(SMBHSTCNT, old_hstcnt);
-    virtual_write_byte(SMBHSTCNT, old_hstcnt & ~SMBHSTCNT_INTREN);
+    reg_read_byte(SMBHSTCNT, old_hstcnt);
+    reg_write_byte(SMBHSTCNT, old_hstcnt & ~SMBHSTCNT_INTREN);
 
-    virtual_write_byte(SMBHSTCNT, xact | SMBHSTCNT_START);
+    reg_write_byte(SMBHSTCNT, xact | SMBHSTCNT_START);
 
     new NTSTATUS:status = i801_wait_intr(hststs, size);
     // restore previous HSTCNT, enabling interrupts if previously enabled
-    virtual_write_byte(SMBHSTCNT, old_hstcnt);
+    reg_write_byte(SMBHSTCNT, old_hstcnt);
     return status;
 }
 
@@ -347,7 +409,7 @@ NTSTATUS:i801_wait_byte_done(&hststs)
 
     do {
         microsleep_short(clock_us);
-        virtual_read_byte(SMBHSTSTS, hststs);
+        reg_read_byte(SMBHSTSTS, hststs);
     } while ((hststs & (STATUS_ERROR_FLAGS | SMBHSTSTS_BYTE_DONE)) == 0 && (get_tick_count() < deadline));
 
     if ((hststs & (STATUS_ERROR_FLAGS | SMBHSTSTS_BYTE_DONE)) == 0)
@@ -374,8 +436,8 @@ NTSTATUS:i801_i2c_blk_byte_by_byte(read_write, in[33], out[33], &hststs)
     new len = in[0];
 
     if (read_write == I2C_SMBUS_WRITE) {
-        virtual_write_byte(SMBHSTDAT0, len);
-        virtual_write_byte(SMBBLKDAT, in[1]);
+        reg_write_byte(SMBHSTDAT0, len);
+        reg_write_byte(SMBBLKDAT, in[1]);
     }
 
     new smbcmd;
@@ -389,7 +451,7 @@ NTSTATUS:i801_i2c_blk_byte_by_byte(read_write, in[33], out[33], &hststs)
     if (len == 1 && read_write == I2C_SMBUS_READ)
         smbcmd |= SMBHSTCNT_LAST_BYTE;
 
-    virtual_write_byte(SMBHSTCNT, smbcmd | SMBHSTCNT_START);
+    reg_write_byte(SMBHSTCNT, smbcmd | SMBHSTCNT_START);
 
     for (new i = 1; i <= len; i++) {
         new NTSTATUS:byte_status = i801_wait_byte_done(hststs);
@@ -399,19 +461,19 @@ NTSTATUS:i801_i2c_blk_byte_by_byte(read_write, in[33], out[33], &hststs)
             return i801_hststs_to_ntstatus(hststs);
 
         if (read_write == I2C_SMBUS_READ) {
-            virtual_read_byte(SMBBLKDAT, out[i]);
+            reg_read_byte(SMBBLKDAT, out[i]);
 
             // Program LAST_BYTE while the controller is still paused on the
             // penultimate BYTE_DONE. Clearing BYTE_DONE then starts the last byte.
             if (i == len - 1)
-                virtual_write_byte(SMBHSTCNT, smbcmd | SMBHSTCNT_LAST_BYTE);
+                reg_write_byte(SMBHSTCNT, smbcmd | SMBHSTCNT_LAST_BYTE);
         }
 
         if (read_write == I2C_SMBUS_WRITE && i + 1 <= len)
-            virtual_write_byte(SMBBLKDAT, in[i + 1]);
+            reg_write_byte(SMBBLKDAT, in[i + 1]);
 
         // signal SMBBLKDAT ready
-        virtual_write_byte(SMBHSTSTS, SMBHSTSTS_BYTE_DONE);
+        reg_write_byte(SMBHSTSTS, SMBHSTSTS_BYTE_DONE);
     }
 
     out[0] = len;
@@ -439,17 +501,17 @@ NTSTATUS:i801_block_transaction_by_block(read_write, command, in[33], out[33], &
 
     /* Set block buffer mode */
     new smbauxctl;
-    virtual_read_byte(SMBAUXCTL, smbauxctl);
-    virtual_write_byte(SMBAUXCTL, smbauxctl | SMBAUXCTL_E32B);
+    reg_read_byte(SMBAUXCTL, smbauxctl);
+    reg_write_byte(SMBAUXCTL, smbauxctl | SMBAUXCTL_E32B);
 
     if (read_write == I2C_SMBUS_WRITE) {
         len = in[0];
         size += len;
-        virtual_write_byte(SMBHSTDAT0, len);
+        reg_write_byte(SMBHSTDAT0, len);
         new smbhstcnt;
-        virtual_read_byte(SMBHSTCNT, smbhstcnt);
+        reg_read_byte(SMBHSTCNT, smbhstcnt);
         for (new i = 0; i < len; i++)
-            virtual_write_byte(SMBBLKDAT, in[i+1]);
+            reg_write_byte(SMBBLKDAT, in[i+1]);
     }
 
     // size = command + count + address (read only) + data...
@@ -472,19 +534,19 @@ NTSTATUS:i801_block_transaction_by_block(read_write, command, in[33], out[33], &
 
         out[0] = len;
         new hstcnt;
-        virtual_read_byte(SMBHSTCNT, hstcnt);
+        reg_read_byte(SMBHSTCNT, hstcnt);
         for (new i = 0; i < len; i++)
-            virtual_read_byte(SMBBLKDAT, out[i + 1]);
+            reg_read_byte(SMBBLKDAT, out[i + 1]);
     }
 cleanup:
-    virtual_read_byte(SMBAUXCTL, smbauxctl);
-    virtual_write_byte(SMBAUXCTL, smbauxctl & ~SMBAUXCTL_E32B);
+    reg_read_byte(SMBAUXCTL, smbauxctl);
+    reg_write_byte(SMBAUXCTL, smbauxctl & ~SMBAUXCTL_E32B);
     return status;
 }
 
 Void:i801_set_hstadd(addr, read_write)
 {
-    virtual_write_byte(SMBHSTADD, ((addr & 0x7f) << 1) | (read_write & 0x01));
+    reg_write_byte(SMBHSTADD, ((addr & 0x7f) << 1) | (read_write & 0x01));
 }
 
 NTSTATUS:i801_simple_transaction(addr, hstcmd, read_write, command, in, &out, &hststs)
@@ -501,15 +563,15 @@ NTSTATUS:i801_simple_transaction(addr, hstcmd, read_write, command, in, &out, &h
         {
             i801_set_hstadd(addr, read_write);
             if (read_write == I2C_SMBUS_WRITE)
-                virtual_write_byte(SMBHSTCMD, hstcmd);
+                reg_write_byte(SMBHSTCMD, hstcmd);
             xact = I801_BYTE;
         }
     case I2C_SMBUS_BYTE_DATA:
         {
             i801_set_hstadd(addr, read_write);
             if (read_write == I2C_SMBUS_WRITE)
-                virtual_write_byte(SMBHSTDAT0, in);
-            virtual_write_byte(SMBHSTCMD, hstcmd);
+                reg_write_byte(SMBHSTDAT0, in);
+            reg_write_byte(SMBHSTCMD, hstcmd);
             xact = I801_BYTE_DATA;
             size += read_write;
         }
@@ -517,19 +579,19 @@ NTSTATUS:i801_simple_transaction(addr, hstcmd, read_write, command, in, &out, &h
         {
             i801_set_hstadd(addr, read_write);
             if (read_write == I2C_SMBUS_WRITE) {
-                virtual_write_byte(SMBHSTDAT0, in & 0xff);
-                virtual_write_byte(SMBHSTDAT1, (in & 0xff00) >>> 8);
+                reg_write_byte(SMBHSTDAT0, in & 0xff);
+                reg_write_byte(SMBHSTDAT1, (in & 0xff00) >>> 8);
             }
-            virtual_write_byte(SMBHSTCMD, hstcmd);
+            reg_write_byte(SMBHSTCMD, hstcmd);
             xact = I801_WORD_DATA;
             size += read_write;
         }
     case I2C_SMBUS_PROC_CALL:
         {
             i801_set_hstadd(addr, read_write);
-            virtual_write_byte(SMBHSTDAT0, in & 0xff);
-            virtual_write_byte(SMBHSTDAT1, (in & 0xff00) >>> 8);
-            virtual_write_byte(SMBHSTCMD, hstcmd);
+            reg_write_byte(SMBHSTDAT0, in & 0xff);
+            reg_write_byte(SMBHSTDAT1, (in & 0xff00) >>> 8);
+            reg_write_byte(SMBHSTCMD, hstcmd);
             read_write = I2C_SMBUS_READ;
             xact = I801_PROC_CALL;
         }
@@ -549,11 +611,11 @@ NTSTATUS:i801_simple_transaction(addr, hstcmd, read_write, command, in, &out, &h
         switch (command) {
         case I2C_SMBUS_BYTE, I2C_SMBUS_BYTE_DATA:
             {
-                virtual_read_byte(SMBHSTDAT0, out);
+                reg_read_byte(SMBHSTDAT0, out);
             }
         case I2C_SMBUS_WORD_DATA, I2C_SMBUS_PROC_CALL:
             {
-                virtual_read_word(SMBHSTDAT0, out);
+                reg_read_word(SMBHSTDAT0, out);
             }
         }
     }
@@ -578,9 +640,9 @@ NTSTATUS:i801_smbus_block_transaction(addr, hstcmd, read_write, command, in[33],
     // For I2C block reads the ICH5 datasheet (p.240) requires the offset/command
     // byte to be written to SMBHSTDAT1 instead of SMBHSTCMD.
     if (command == I2C_SMBUS_I2C_BLOCK_DATA && read_write == I2C_SMBUS_READ)
-        virtual_write_byte(SMBHSTDAT1, hstcmd);
+        reg_write_byte(SMBHSTDAT1, hstcmd);
     else
-        virtual_write_byte(SMBHSTCMD, hstcmd);
+        reg_write_byte(SMBHSTCMD, hstcmd);
 
     // I2C block data uses byte-by-byte mode; SMBus block and proc-call use block-buffer mode.
     if (command == I2C_SMBUS_I2C_BLOCK_DATA)
@@ -600,11 +662,11 @@ NTSTATUS:i801_inuse(bool:inuse)
         // Linux doesn't do this, since some BIOSes might not unlock it
         new deadline = get_tick_count() + MAX_TIMEOUT;
         new is_inuse;
-        virtual_read_byte(SMBHSTSTS, is_inuse);
+        reg_read_byte(SMBHSTSTS, is_inuse);
         is_inuse &= SMBHSTSTS_INUSE_STS;
         while (is_inuse && (get_tick_count() < deadline)) {
             microsleep(250);
-            virtual_read_byte(SMBHSTSTS, is_inuse);
+            reg_read_byte(SMBHSTSTS, is_inuse);
             is_inuse &= SMBHSTSTS_INUSE_STS;
         }
 
@@ -616,7 +678,7 @@ NTSTATUS:i801_inuse(bool:inuse)
     } else {
         // Unlock the SMBus device for use by BIOS/ACPI, and clear status flags
         // if not done already.
-        virtual_write_byte(SMBHSTSTS, SMBHSTSTS_INUSE_STS | STATUS_FLAGS);
+        reg_write_byte(SMBHSTSTS, SMBHSTSTS_INUSE_STS | STATUS_FLAGS);
         return STATUS_SUCCESS;
     }
 }
@@ -637,11 +699,11 @@ NTSTATUS:i801_access_simple(addr, read_write, command, size, in, &out)
     if (!NT_SUCCESS(status))
         goto unlock;
 
-    status = virtual_read_byte(SMBAUXCTL, smbauxctl);
+    status = reg_read_byte(SMBAUXCTL, smbauxctl);
     if (!NT_SUCCESS(status))
         goto unlock;
 
-    status = virtual_write_byte(SMBAUXCTL, smbauxctl & (~SMBAUXCTL_CRC));
+    status = reg_write_byte(SMBAUXCTL, smbauxctl & (~SMBAUXCTL_CRC));
     if (!NT_SUCCESS(status))
         goto unlock;
 
@@ -687,11 +749,11 @@ NTSTATUS:i801_access_block(addr, read_write, command, size, in[33], out[33])
     if (!NT_SUCCESS(status))
         goto unlock;
 
-    status = virtual_read_byte(SMBAUXCTL, smbauxctl);
+    status = reg_read_byte(SMBAUXCTL, smbauxctl);
     if (!NT_SUCCESS(status))
         goto unlock;
 
-    status = virtual_write_byte(SMBAUXCTL, smbauxctl & (~SMBAUXCTL_CRC));
+    status = reg_write_byte(SMBAUXCTL, smbauxctl & (~SMBAUXCTL_CRC));
     if (!NT_SUCCESS(status))
         goto unlock;
 
@@ -823,19 +885,24 @@ DEFINE_IOCTL(ioctl_smbus_xfer) {
     new pci_cmd_original;
     new bool:pci_cmd_enabled_here = false;
 
-    status = pci_config_read_word(pci_addr[0], pci_addr[1], pci_addr[2], PCICMD, pci_cmd_original);
-    if (!NT_SUCCESS(status))
-        return status;
-
-    //PCI CMD memory decoding not enabled
-    if (0 == (pci_cmd_original & PCICMD_MMBIT))
+    // Memory-space decoding is only required for the memory-mapped access path.
+    // The I/O-port path needs no PCICMD changes (I/O decode is left as BIOS set it).
+    if (i801_use_mmio)
     {
-        //Enable it for the duration of this call
-        status = pci_config_write_word(pci_addr[0], pci_addr[1], pci_addr[2], PCICMD, pci_cmd_original | PCICMD_MMBIT);
+        status = pci_config_read_word(pci_addr[0], pci_addr[1], pci_addr[2], PCICMD, pci_cmd_original);
         if (!NT_SUCCESS(status))
             return status;
 
-        pci_cmd_enabled_here = true;
+        //PCI CMD memory decoding not enabled
+        if (0 == (pci_cmd_original & PCICMD_MMBIT))
+        {
+            //Enable it for the duration of this call
+            status = pci_config_write_word(pci_addr[0], pci_addr[1], pci_addr[2], PCICMD, pci_cmd_original | PCICMD_MMBIT);
+            if (!NT_SUCCESS(status))
+                return status;
+
+            pci_cmd_enabled_here = true;
+        }
     }
 
     switch (hstcmd) {
@@ -1018,7 +1085,7 @@ NTSTATUS:main() {
 }
 
 public NTSTATUS:unload() {
-    if (i801_smba != NULL)
-        io_space_unmap(i801_smba, SMBMBAR_SIZE);
+    if (i801_mmio_base != NULL)
+        io_space_unmap(i801_mmio_base, SMBMBAR_SIZE);
     return STATUS_SUCCESS;
 }

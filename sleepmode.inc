@@ -38,6 +38,16 @@ stock Void:microsleep_long(us) {
     }
 }
 
+// Include the first polling interval in the initial sleep when both waits yield.
+stock Void:microsleep_before_first_poll(transfer_us, poll_us) {
+    if (g_sleep_mode == SleepMode_AlwaysSleep) {
+        microsleep(transfer_us + poll_us);
+    } else {
+        microsleep_long(transfer_us);
+        microsleep_short(poll_us);
+    }
+}
+
 #if !defined(NO_SLEEPMODE_IOCTL)
 
 DEFINE_IOCTL_SIZED(ioctl_set_sleep_mode, 1, 0) {

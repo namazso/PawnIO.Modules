@@ -77,6 +77,11 @@
 // adjacent-line, bit 2 DCU, bit 3 DCU IP. Used for CPU tuning.
 #define MSR_MISC_FEATURE_CONTROL    0x000001a4
 
+// Speed Shift EPP, bidirectional PROCHOT# / C-state pre-wake, and flex ratio / OC lock.
+#define MSR_FLEX_RATIO 0x00000194
+#define MSR_POWER_CTL 0x000001fc
+#define MSR_IA32_HWP_REQUEST 0x00000774
+
 bool:is_allowed_msr_read(msr) {
     switch (msr) {
         case MSR_IA32_BIOS_SIGN_ID, MSR_IA32_PACKAGE_THERM_STATUS, MSR_IA32_PERF_STATUS, MSR_IA32_TEMPERATURE_TARGET,
@@ -88,7 +93,7 @@ bool:is_allowed_msr_read(msr) {
             MSR_PP1_POWER_LIMIT, MSR_PP1_ENERGY_STATUS, MSR_PP1_POLICY,
             MSR_PLATFORM_ENERGY_STATUS, MSR_PERF_LIMIT_REASONS, MSR_RING_PERF_LIMIT_REASONS, MSR_RAPL_POWER_UNIT, MSR_PLATFORM_INFO,
             MSR_EBL_CR_POWERON, MSR_TURBO_RATIO_LIMIT, MSR_SECONDARY_TURBO_RATIO_LIMIT, MSR_OC_MAILBOX, MSR_VR_MAILBOX_INTERFACE, MSR_VR_MAILBOX_DATA,
-            MSR_MISC_FEATURE_CONTROL:
+            MSR_MISC_FEATURE_CONTROL, MSR_FLEX_RATIO, MSR_POWER_CTL, MSR_IA32_HWP_REQUEST:
             return true;
         default:
             return false;
@@ -103,7 +108,8 @@ bool:is_allowed_msr_write(msr) {
     switch (msr) {
         case MSR_VR_CURRENT_CONFIG, MSR_PKG_POWER_LIMIT, MSR_OC_MAILBOX, MSR_VR_MAILBOX_INTERFACE, MSR_VR_MAILBOX_DATA,
              MSR_MISC_FEATURE_CONTROL, MSR_IA32_TEMPERATURE_TARGET,
-             MSR_TURBO_RATIO_LIMIT, MSR_SECONDARY_TURBO_RATIO_LIMIT, MSR_UNCORE_RATIO_LIMIT:
+             MSR_TURBO_RATIO_LIMIT, MSR_SECONDARY_TURBO_RATIO_LIMIT, MSR_UNCORE_RATIO_LIMIT,
+             MSR_POWER_CTL, MSR_IA32_HWP_REQUEST:
             return true;
         default:
             return false;

@@ -28,9 +28,13 @@
 
 #define MCHBAREN        0x01
 
+#define MCHBAR_PKG_RAPL_LIMIT   0x59A0
+#define PKG_RAPL_LIMIT_LOCK     BIT(63)
+
 new g_mchbar_addr = 0;
 new g_mchbar_size = 0;
 new VA:g_mchbar_va = NULL;
+new bool:g_allow_pkg_rapl_write = false;
 
 // https://github.com/torvalds/linux/blob/master/arch/x86/include/asm/intel-family.h
 const CodeName: {
@@ -175,6 +179,19 @@ CodeName:get_code_name(family, model) {
     return CPU_UNKNOWN;
 }
 
+bool:supports_pkg_rapl_mmio(CodeName:code_name) {
+    switch (code_name) {
+        case CPU_UNKNOWN,
+            CPU_SANDYBRIDGE_X, CPU_IVYBRIDGE_X, CPU_HASWELL_X,
+            CPU_BROADWELL_X, CPU_BROADWELL_D,
+            CPU_SKYLAKE_X, CPU_ICELAKE_X, CPU_ICELAKE_D, CPU_ICELAKE_NNPI:
+            return false;
+        default:
+            return true;
+    }
+    return false;
+}
+
 NTSTATUS:mchbar_init(CodeName:code_name) {
     new didvid;
     new NTSTATUS:status = pci_config_read_dword(0, 0, 0, 0, didvid);
@@ -210,6 +227,8 @@ NTSTATUS:mchbar_init(CodeName:code_name) {
     g_mchbar_va = io_space_map(g_mchbar_addr, g_mchbar_size);
     if (g_mchbar_va == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
+
+    g_allow_pkg_rapl_write = supports_pkg_rapl_mmio(code_name);
 
     return STATUS_SUCCESS;
 }
@@ -256,6 +275,56 @@ DEFINE_IOCTL_SIZED(ioctl_read_qword, 1, 1) {
 
     out[0] = value;
     return status;
+}
+
+// MMIO mirror of MSR_PKG_POWER_LIMIT (0x610) on Intel client CPUs.
+bool:is_allowed_mchbar_qword_write(offset) {
+    if (!g_allow_pkg_rapl_write)
+        return false;
+
+    switch (offset) {
+        case MCHBAR_PKG_RAPL_LIMIT:
+            return true;
+        default:
+            return false;
+    }
+    return false;
+}
+
+/// Write an allowlisted qword register in mchbar.
+///
+/// Currently restricted to PKG_RAPL_LIMIT (0x59A0) on client CPUs. Refuses
+/// writes if the hardware lock bit (bit 63) is already set or if the caller
+/// attempts to set bit 63.
+///
+/// @param in [0] = offset, [1] = value
+/// @param in_size Must be 2
+/// @param out_size Must be 0
+/// @return An NTSTATUS
+DEFINE_IOCTL_SIZED(ioctl_write_qword, 2, 0) {
+    new offset = in[0];
+    new value = in[1];
+
+    if (!is_allowed_mchbar_qword_write(offset))
+        return STATUS_ACCESS_DENIED;
+    if (offset < 0 || g_mchbar_size < 8 || offset > g_mchbar_size - 8)
+        return STATUS_ACCESS_DENIED;
+    if (offset & 0x7)
+        return STATUS_ACCESS_DENIED;
+
+    if (offset == MCHBAR_PKG_RAPL_LIMIT) {
+        if ((value & PKG_RAPL_LIMIT_LOCK) != 0)
+            return STATUS_ACCESS_DENIED;
+
+        new cur = 0;
+        new NTSTATUS:status = virtual_read_qword(g_mchbar_va + offset, cur);
+        if (!NT_SUCCESS(status))
+            return status;
+        if ((cur & PKG_RAPL_LIMIT_LOCK) != 0)
+            return STATUS_ACCESS_DENIED;
+    }
+
+    return virtual_write_qword(g_mchbar_va + offset, value);
 }
 
 /// Get MCHBAR address

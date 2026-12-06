@@ -21,7 +21,9 @@
 //   This module replaces a known-vulnerable third-party driver
 //   (CVE-2023-1679 / mydrivers64.sys) on a specific chassis.  It is NOT an
 //   unrestricted physical-memory bridge -- it targets exactly one MMIO BAR
-//   and only the relevant 0x80-byte slice that maps the DSDT ECOR opregion.
+//   and only the relevant 0x100-byte EC window that contains the DSDT ECOR
+//   opregion (the DSDT declares 0x80 bytes; the fan RPM registers at 0x84/0x85
+//   live in the upper half of the same 256-byte EC window).
 //   If you prefer write-restricted variants, see the TODO below.
 
 #include <pawnio.inc>
@@ -45,7 +47,7 @@
 //  - thinkpad_acpi drivers/ec.c / tp_smapi thinkpad_ec.c (register map)
 
 #define EC_BASE    0x00000000FE00DA00
-#define EC_SIZE    0x80
+#define EC_SIZE    0x100
 
 new VA:g_ec = NULL;
 
@@ -142,21 +144,21 @@ DEFINE_IOCTL_SIZED(ioctl_identity, 0, 4) {
 }
 
 /// Read a byte from the ThinkPad EC MMIO window.
-/// @param in [0] = Offset (0..0x7F)
+/// @param in [0] = Offset (0..0xFF)
 /// @param out [0] = Value read
 DEFINE_IOCTL_SIZED(ioctl_read, 1, 1) {
     return ec_read_byte(in[0], out[0]);
 }
 
 /// Read a little-endian word from the ThinkPad EC MMIO window.
-/// @param in [0] = Offset (0..0x7E)
+/// @param in [0] = Offset (0..0xFE)
 /// @param out [0] = Word read
 DEFINE_IOCTL_SIZED(ioctl_read_u16, 1, 1) {
     return ec_read_word(in[0], out[0]);
 }
 
 /// Write a byte to the ThinkPad EC MMIO window.
-/// @param in [0] = Offset (0..0x7F), [1] = Value
+/// @param in [0] = Offset (0..0xFF), [1] = Value
 DEFINE_IOCTL_SIZED(ioctl_write, 2, 0) {
     return ec_write_byte(in[0], in[1]);
 }

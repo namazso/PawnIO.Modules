@@ -36,6 +36,7 @@ const PORT_PPI_B = 0x61;
 
 const PPI_B_TIMER2_GATE = BIT(0);
 const PPI_B_SPEAKER_EN = BIT(1);
+const PPI_B_TIMER2_OUT = BIT(5); // Read-only via OP_PPI_READ.
 
 const PPI_B_WRITE_MASK =
     PPI_B_TIMER2_GATE | PPI_B_SPEAKER_EN;
@@ -79,150 +80,23 @@ const PCI_VENDOR_INTEL = 0x8086;
 const PCH_BUS = 0;
 const PCH_DEVICE = 31;
 const PCH_FUNCTION_LPC = 0;
+const PCH_FUNCTION_P2SB = 1;
+
+const PCI_REG_SBREG_BAR = 0x10;
+const PCI_REG_SBREG_BARH = 0x14;
 
 const PCI_REG_DIDVID = 0x00;
 
 // ============================================================
-// Supported CPU models
+// CSMWrap CPU model / PCR layouts (experimental at OS runtime)
 // ============================================================
 
-const INTEL_FAMILY_CORE = 0x06;
-
-const CPU_ALDERLAKE_S = 0x97;
-const CPU_ALDERLAKE_P = 0x9A;
-const CPU_ALDERLAKE_N = 0xBE;
-
-const CPU_RAPTORLAKE = 0xB7;
-const CPU_RAPTORLAKE_P = 0xBA;
-const CPU_RAPTORLAKE_S = 0xBF;
-
-// ============================================================
-// Supported LPC/eSPI device IDs
-// ============================================================
-
-// Alder Lake / Raptor Lake mobile SoC PCH.
-const PCH_ADL_P = 0x5182;
-const PCH_RPL_P_1 = 0x519D;
-const PCH_RPL_P_2 = 0x519E;
-const PCH_RPL_P_3 = 0x519F;
-const PCH_ADL_N = 0x5481;
-
-// Intel 600-series desktop PCH.
-const PCH_Q670 = 0x7A83;
-const PCH_Z690 = 0x7A84;
-const PCH_H670 = 0x7A85;
-const PCH_B660 = 0x7A86;
-const PCH_H610 = 0x7A87;
-const PCH_W680 = 0x7A88;
-
-// Intel 600-series mobile HX PCH.
-const PCH_HM670 = 0x7A8C;
-const PCH_WM690 = 0x7A8D;
-
-// Intel 700-series desktop PCH.
-const PCH_Z790 = 0x7A04;
-const PCH_H770 = 0x7A05;
-const PCH_B760 = 0x7A06;
-
-// Intel 700-series mobile HX PCH.
-const PCH_HM770 = 0x7A0C;
-const PCH_WM790 = 0x7A0D;
-
-// ============================================================
-// Intel PCR register layouts
-// ============================================================
-
+const INTEL_FAMILY_CORE = 6;
 const PCR_BASE_MOBILE = 0xFD000000;
 const PCR_BASE_DESKTOP = 0xE0000000;
-
-const PCR_PID_ITSS_ADL_RPL = 0xC4;
 const PCR_OFFSET_ITSSPRC = 0x3300;
-
-// ITSS Power Reduction Control.
-//
-// Bit 2: 8254 Static Clock Gating Enable.
-//
-// 0: static clock gating disabled.
-// 1: 8254 timer statically disabled.
-
 const ITSSPRC_CGE8254 = BIT(2);
-
 const MMIO_PAGE_SIZE = 0x1000;
-
-// ============================================================
-// Platform descriptor
-// ============================================================
-
-const PIT_PLATFORM_UNKNOWN = 0;
-const PIT_PLATFORM_ADL_RPL_MOBILE = 1;
-const PIT_PLATFORM_600_DESKTOP = 2;
-const PIT_PLATFORM_700_DESKTOP = 3;
-
-
-// ============================================================
-// CPU model validation
-// ============================================================
-
-bool:is_mobile_cpu_model(model) {
-    switch (model) {
-        case CPU_ALDERLAKE_P,
-             CPU_ALDERLAKE_N,
-             CPU_RAPTORLAKE_P: {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-bool:is_desktop_cpu_model(model) {
-    switch (model) {
-        case CPU_ALDERLAKE_S,
-             CPU_RAPTORLAKE,
-             CPU_RAPTORLAKE_S: {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-// ============================================================
-// PCH identification
-// ============================================================
-
-classify_pch(device_id) {
-    switch (device_id) {
-        case PCH_ADL_P,
-             PCH_RPL_P_1,
-             PCH_RPL_P_2,
-             PCH_RPL_P_3,
-             PCH_ADL_N: {
-            return PIT_PLATFORM_ADL_RPL_MOBILE;
-        }
-
-        case PCH_Q670,
-             PCH_Z690,
-             PCH_H670,
-             PCH_B660,
-             PCH_H610,
-             PCH_W680,
-             PCH_HM670,
-             PCH_WM690: {
-            return PIT_PLATFORM_600_DESKTOP;
-        }
-
-        case PCH_Z790,
-             PCH_H770,
-             PCH_B760,
-             PCH_HM770,
-             PCH_WM790: {
-            return PIT_PLATFORM_700_DESKTOP;
-        }
-    }
-
-    return PIT_PLATFORM_UNKNOWN;
-}
 
 // ============================================================
 // PCI read helper
@@ -258,98 +132,55 @@ NTSTATUS:read_pch_config(
 // Validate Intel CPU and PCH
 // ============================================================
 
-/// Determine whether the current platform has an explicitly
-/// supported Intel static clock-gating layout.
-///
-/// Unsupported platforms are rejected.
-///
-/// No PCI or MMIO addresses are accepted from user mode.
-
-NTSTATUS:detect_pit_platform(
-    &expected_pcr_base,
-    &itss_pid,
-    &itssprc_offset
-) {
+/// CPU model mappings from the supplied CSMWrap workaround.
+/// Require an Intel host bridge as well as Intel CPUID.
+NTSTATUS:detect_pit_platform(&expected_pcr_base, &itss_pid, &itssprc_offset) {
     expected_pcr_base = 0;
     itss_pid = 0;
     itssprc_offset = 0;
 
-    if (get_arch() != ARCH_X64)
-        return STATUS_NOT_SUPPORTED;
-
-    if (get_cpu_vendor() != CpuVendor_Intel)
+    if (get_arch() != ARCH_X64 || get_cpu_vendor() != CpuVendor_Intel)
         return STATUS_NOT_SUPPORTED;
 
     new fms = get_cpu_fms();
-
-    new family = cpu_fms_family(fms);
-    new model = cpu_fms_model(fms);
-
-    if (family != INTEL_FAMILY_CORE)
+    if (cpu_fms_family(fms) != INTEL_FAMILY_CORE)
         return STATUS_NOT_SUPPORTED;
 
-    new didvid = 0;
-
-    new NTSTATUS:status = read_pch_config(
-        PCH_FUNCTION_LPC,
-        PCI_REG_DIDVID,
-        didvid
-    );
-
+    new host = 0;
+    new NTSTATUS:status = pci_config_read_dword(0, 0, 0, 0, host);
     if (!NT_SUCCESS(status))
         return status;
-
-    if (didvid == 0)
-        return STATUS_DEVICE_NOT_READY;
-
-    new vendor_id =
-        didvid & 0xFFFF;
-
-    new device_id =
-        (didvid >>> 16) & 0xFFFF;
-
-    // Strict Intel PCI vendor validation.
-    if (vendor_id != PCI_VENDOR_INTEL)
+    if ((host & 0xFFFF) != PCI_VENDOR_INTEL)
         return STATUS_NOT_SUPPORTED;
 
-    new platform =
-        classify_pch(device_id);
-
-    switch (platform) {
-        case PIT_PLATFORM_ADL_RPL_MOBILE: {
-            if (!is_mobile_cpu_model(model))
-                return STATUS_NOT_SUPPORTED;
-
-            expected_pcr_base =
-                PCR_BASE_MOBILE;
+    new model = cpu_fms_model(fms);
+    switch (model) {
+        // Meteor Lake, Arrow Lake, Lunar Lake
+        case 0xAC, 0xAA, 0xC6, 0xC5, 0xB5, 0xBD: {
+            expected_pcr_base = PCR_BASE_DESKTOP;
+            itss_pid = 0xCA;
         }
-
-        case PIT_PLATFORM_600_DESKTOP,
-             PIT_PLATFORM_700_DESKTOP: {
-            if (!is_desktop_cpu_model(model))
-                return STATUS_NOT_SUPPORTED;
-
-            expected_pcr_base =
-                PCR_BASE_DESKTOP;
+        // Panther Lake
+        case 0xCC: {
+            expected_pcr_base = PCR_BASE_DESKTOP;
+            itss_pid = 0x69;
         }
-
+        // Alder Lake and Raptor Lake desktop
+        case 0x97, 0xB7, 0xBF: {
+            expected_pcr_base = PCR_BASE_DESKTOP;
+            itss_pid = 0xC4;
+        }
+        // Alder Lake and Raptor Lake mobile; Skylake through Tiger Lake
+        case 0x9A, 0xBA, 0x4E, 0x5E, 0x55, 0x8E, 0x9E,
+             0xA5, 0xA6, 0x7E, 0x8C, 0x8D: {
+            expected_pcr_base = PCR_BASE_MOBILE;
+            itss_pid = 0xC4;
+        }
         default: {
             return STATUS_NOT_SUPPORTED;
         }
     }
-
-    itss_pid =
-        PCR_PID_ITSS_ADL_RPL;
-
-    itssprc_offset =
-        PCR_OFFSET_ITSSPRC;
-
-    debug_print(
-        ''PcSpeaker: Intel CPU=%x PCH=%x\n'',
-        model,
-        device_id
-    );
-
+    itssprc_offset = PCR_OFFSET_ITSSPRC;
     return STATUS_SUCCESS;
 }
 
@@ -372,38 +203,93 @@ stock calculate_pcr_address(
 // Resolve actual ITSSPRC mapping
 // ============================================================
 
-/// Resolve the ITSSPRC physical MMIO address for a validated
-/// Intel platform without touching hidden P2SB PCI config.
+/// Discover the actual SBREG BAR of a visible Intel P2SB.
+/// Do not alter PCI visibility or use an unverified fallback for MMIO.
+NTSTATUS:resolve_sbreg_bar(&base) {
+    base = 0;
+    new didvid = 0;
+    new low = 0;
+    new high = 0;
 
-NTSTATUS:resolve_itssprc_address(
-    &physical_address
-) {
-    physical_address = 0;
-
-    new expected_pcr_base;
-    new itss_pid;
-    new itssprc_offset;
-
-    new NTSTATUS:status = detect_pit_platform(
-        expected_pcr_base,
-        itss_pid,
-        itssprc_offset
+    new NTSTATUS:status = read_pch_config(
+        PCH_FUNCTION_P2SB, PCI_REG_DIDVID, didvid
     );
-
     if (!NT_SUCCESS(status))
         return status;
 
+    if ((didvid & 0xFFFF) != PCI_VENDOR_INTEL)
+        return STATUS_NOT_SUPPORTED;
+
+    status = read_pch_config(
+        PCH_FUNCTION_P2SB, PCI_REG_SBREG_BAR, low
+    );
+    if (!NT_SUCCESS(status))
+        return status;
+
+    // SBREG must be a memory BAR. Accept 32-bit or 64-bit types.
+    if ((low & 1) != 0)
+        return STATUS_DEVICE_NOT_READY;
+
+    switch (low & 6) {
+        case 0: {
+            high = 0;
+        }
+        case 4: {
+            status = read_pch_config(
+                PCH_FUNCTION_P2SB, PCI_REG_SBREG_BARH, high
+            );
+            if (!NT_SUCCESS(status))
+                return status;
+        }
+        default: {
+            return STATUS_DEVICE_NOT_READY;
+        }
+    }
+
+    base = (high << 32) | (low & 0xFFFFFFF0);
+
+    // These layouts expect an aligned PCR window.
+    if (base == 0 || (base & 0xFFFFFF) != 0)
+        return STATUS_DEVICE_NOT_READY;
+
+    return STATUS_SUCCESS;
+}
+
+/// Resolve the physical register only after CPU/PCH validation and
+/// successful discovery of the actual BAR. Hidden P2SB fails closed.
+NTSTATUS:resolve_itssprc_address(&physical_address) {
+    physical_address = 0;
+    new expected_pcr_base;
+    new itss_pid;
+    new itssprc_offset;
+    new actual_base;
+
+    new NTSTATUS:status = detect_pit_platform(
+        expected_pcr_base, itss_pid, itssprc_offset
+    );
+    if (!NT_SUCCESS(status))
+        return status;
+
+    status = resolve_sbreg_bar(actual_base);
+    if (!NT_SUCCESS(status)) {
+        debug_print(''PcSpeaker: P2SB BAR unavailable\n'');
+        return status;
+    }
+
+    // Require agreement with the generation-specific layout.
+    // A relocated BAR needs separate platform validation.
+    if (actual_base != expected_pcr_base) {
+        debug_print(''PcSpeaker: unexpected SBREG BAR\n'');
+        return STATUS_NOT_SUPPORTED;
+    }
+
     physical_address = calculate_pcr_address(
-        expected_pcr_base,
-        itss_pid,
-        itssprc_offset
+        actual_base, itss_pid, itssprc_offset
     );
 
     debug_print(
-        ''PcSpeaker: ITSSPRC physical=%x\n'',
-        physical_address
+        ''PcSpeaker: ITSSPRC physical=%x\n'', physical_address
     );
-
     return STATUS_SUCCESS;
 }
 
@@ -467,8 +353,8 @@ NTSTATUS:access_pit_clock(
         before &= 0xFFFFFFFF;
         after = before;
 
-        // Reject inaccessible or unmapped register reads.
-        if (before == 0xFFFFFFFF || before == 0) {
+        // Reject all-ones reads. Zero can be a valid register value.
+        if (before == 0xFFFFFFFF) {
             status = STATUS_DEVICE_NOT_READY;
         } else if (
             wakeup &&
@@ -492,7 +378,7 @@ NTSTATUS:access_pit_clock(
                 if (NT_SUCCESS(status)) {
                     after &= 0xFFFFFFFF;
 
-                    if (after == 0xFFFFFFFF || after == 0) {
+                    if (after == 0xFFFFFFFF) {
                         status =
                             STATUS_DEVICE_NOT_READY;
                     } else if (

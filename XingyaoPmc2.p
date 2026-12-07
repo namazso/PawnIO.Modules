@@ -10,26 +10,24 @@
 
 #define PMC_BIOS_KEY ''\\Registry\\Machine\\HARDWARE\\DESCRIPTION\\System\\BIOS''
 
-NTSTATUS:check_platform_identity(const key[], const expected[]) {
-    new value[64], len;
-    new NTSTATUS:status = reg_query_sz(PMC_BIOS_KEY, key, value, sizeof value, len);
-    if (status != STATUS_SUCCESS)
-        return status;
-    for (new i = 0; i < len; ++i) {
-        if (expected[i] == 0 || toupper(value[i]) != expected[i])
-            return STATUS_NOT_SUPPORTED;
-    }
-    return expected[len] == 0 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+bool:is_board_token_char(c) {
+    c = toupper(c);
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
 }
 
 NTSTATUS:check_platform() {
-    new NTSTATUS:status = check_platform_identity(''BaseBoardProduct'', ''XINGYAO SERIES-P916F-PTL'');
+    new board[64], len;
+    new NTSTATUS:status = reg_query_sz(PMC_BIOS_KEY, ''BaseBoardProduct'', board, sizeof board, len);
     if (status != STATUS_SUCCESS)
         return status;
-    status = check_platform_identity(''SystemManufacturer'', ''MECHREVO'');
-    if (status != STATUS_SUCCESS)
-        return status;
-    return check_platform_identity(''BIOSVersion'', ''1.00'');
+    for (new i = 0; i + 5 <= len; ++i) {
+        if ((i > 0 && is_board_token_char(board[i - 1])) || (i + 5 < len && is_board_token_char(board[i + 5])))
+            continue;
+        if (toupper(board[i]) == 'P' && board[i + 1] == '9' && board[i + 2] == '1'
+            && board[i + 3] == '6' && toupper(board[i + 4]) == 'F')
+            return STATUS_SUCCESS;
+    }
+    return STATUS_NOT_SUPPORTED;
 }
 
 NTSTATUS:main() {

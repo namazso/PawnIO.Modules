@@ -153,12 +153,11 @@ const MMIO_PAGE_SIZE = 0x1000;
 // Platform descriptor
 // ============================================================
 
-enum PitPlatform {
-    PIT_PLATFORM_UNKNOWN = 0,
-    PIT_PLATFORM_ADL_RPL_MOBILE,
-    PIT_PLATFORM_600_DESKTOP,
-    PIT_PLATFORM_700_DESKTOP
-};
+const PIT_PLATFORM_UNKNOWN = 0;
+const PIT_PLATFORM_ADL_RPL_MOBILE = 1;
+const PIT_PLATFORM_600_DESKTOP = 2;
+const PIT_PLATFORM_700_DESKTOP = 3;
+
 
 // ============================================================
 // CPU model validation
@@ -192,7 +191,7 @@ bool:is_desktop_cpu_model(model) {
 // PCH identification
 // ============================================================
 
-PitPlatform:classify_pch(device_id) {
+classify_pch(device_id) {
     switch (device_id) {
         case PCH_ADL_P,
              PCH_RPL_P_1,
@@ -313,7 +312,7 @@ NTSTATUS:detect_pit_platform(
     if (vendor_id != PCI_VENDOR_INTEL)
         return STATUS_NOT_SUPPORTED;
 
-    new PitPlatform:platform =
+    new platform =
         classify_pch(device_id);
 
     switch (platform) {
@@ -532,11 +531,13 @@ NTSTATUS:access_pit_clock(
 /// Unsupported platforms return STATUS_NOT_SUPPORTED.
 /// Inaccessible registers return an error.
 
-DEFINE_IOCTL_SIZED(
-    ioctl_is_pit_wakeup_needed,
-    0,
-    1
-) {
+DEFINE_IOCTL(ioctl_is_pit_wakeup_needed) {
+    if (in_size != 0)
+        return STATUS_INVALID_PARAMETER;
+
+    if (out_size < 1)
+        return STATUS_BUFFER_TOO_SMALL;
+
     new before = 0;
     new after = 0;
 
@@ -576,11 +577,10 @@ DEFINE_IOCTL_SIZED(
 ///
 /// This operation affects all three PIT channels.
 
-DEFINE_IOCTL_SIZED(
-    ioctl_wakeup_pit,
-    0,
-    0
-) {
+DEFINE_IOCTL(ioctl_wakeup_pit) {
+    if (in_size != 0 || out_size != 0)
+        return STATUS_INVALID_PARAMETER;
+
     new before = 0;
     new after = 0;
 
@@ -604,7 +604,7 @@ DEFINE_IOCTL_SIZED(
 }
 
 // ============================================================
-// Speaker batch helpers
+// Original speaker batch helpers
 // ============================================================
 
 stock cmd_opcode(cmd) {

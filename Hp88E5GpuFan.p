@@ -116,7 +116,7 @@ stock NTSTATUS:restore_bios_auto() {
         return STATUS_IO_DEVICE_ERROR;
 
     new f40f = xram_read_byte(XRAM_FANE_FNSW);
-    if (!xram_write_verified(XRAM_FANE_FNSW, f40f & (~FNSW_GPU_OVERRIDE_BIT & 0xFF)))
+    if (!xram_write_verified(XRAM_FANE_FNSW, f40f & ((~FNSW_GPU_OVERRIDE_BIT) & 0xFF)))
         return STATUS_IO_DEVICE_ERROR;
 
     if (xram_read_byte(XRAM_GPU_TARGET) != GPU_TARGET_BIOS_AUTO ||

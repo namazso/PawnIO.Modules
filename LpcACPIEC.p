@@ -20,7 +20,9 @@
 #include <pawnio.inc>
 
 is_port_allowed(port) {
-    return port == 0x62 || port == 0x66;
+    // PMC1 (0x62/0x66) is owned by the OS ACPI EC driver; PMC2 (0x68/0x6C)
+    // is the ITE second EC channel used by vendor tools while the OS runs.
+    return port == 0x62 || port == 0x66 || port == 0x68 || port == 0x6C;
 }
 
 /// Read byte from ACPI EC.

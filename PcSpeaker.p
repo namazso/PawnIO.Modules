@@ -86,6 +86,14 @@ const PCI_REG_SBREG_BAR = 0x10;
 const PCI_REG_SBREG_BARH = 0x14;
 
 const PCI_REG_DIDVID = 0x00;
+const PCI_REG_COMMAND = 0x04;
+const PCI_COMMAND_MEMORY = BIT(1);
+const PCI_CONFIG_ADDRESS = 0xCF8;
+const PCI_CONFIG_DATA = 0xCFC;
+const PCI_REG_P2SBC = 0xE0;
+const P2SBC_HIDE_BYTE = BIT(0);
+// Enable only in a controlled test environment with exclusive PCI access.
+const EXPERIMENTAL_HIDDEN_P2SB = 0;
 
 // ============================================================
 // CSMWrap CPU model / PCR layouts (experimental at OS runtime)
@@ -204,8 +212,7 @@ stock calculate_pcr_address(
 // ============================================================
 
 /// Discover the actual SBREG BAR of a visible Intel P2SB.
-/// Do not alter PCI visibility or use an unverified fallback for MMIO.
-NTSTATUS:resolve_sbreg_bar(&base) {
+NTSTATUS:resolve_visible_sbreg_bar(&base) {
     base = 0;
     new didvid = 0;
     new low = 0;
@@ -225,6 +232,13 @@ NTSTATUS:resolve_sbreg_bar(&base) {
     );
     if (!NT_SUCCESS(status))
         return status;
+
+    new command = 0;
+    status = read_pch_config(PCH_FUNCTION_P2SB, PCI_REG_COMMAND, command);
+    if (!NT_SUCCESS(status))
+        return status;
+    if ((command & PCI_COMMAND_MEMORY) == 0)
+        return STATUS_DEVICE_NOT_READY;
 
     // SBREG must be a memory BAR. Accept 32-bit or 64-bit types.
     if ((low & 1) != 0)
@@ -255,8 +269,83 @@ NTSTATUS:resolve_sbreg_bar(&base) {
     return STATUS_SUCCESS;
 }
 
+// Experimental legacy PCI configuration mechanism #1.
+// Caller must arrange exclusive PCI configuration access across the OS.
+// Local interrupt masking is NOT a system-wide PCI configuration lock.
+// Do not use on systems where Windows restricts raw PCI accesses.
+stock p2sb_config_address(offset) {
+    return 0x80000000 | (PCH_BUS << 16) | (PCH_DEVICE << 11)
+        | (PCH_FUNCTION_P2SB << 8) | (offset & 0xFC);
+}
+
+stock p2sb_raw_read(offset) {
+    io_out_dword(PCI_CONFIG_ADDRESS, p2sb_config_address(offset));
+    return io_in_dword(PCI_CONFIG_DATA) & 0xFFFFFFFF;
+}
+
+stock p2sb_raw_hide(value) {
+    io_out_dword(PCI_CONFIG_ADDRESS, p2sb_config_address(PCI_REG_P2SBC));
+    io_out_byte(PCI_CONFIG_DATA + 1, value & 0xFF);
+}
+
+/// Only called after the original CPU/host bridge validation.
+/// No blind BAR fallback; restore visibility before returning.
+NTSTATUS:resolve_sbreg_bar(&base) {
+    base = 0;
+    new didvid = 0;
+    new NTSTATUS:status = read_pch_config(PCH_FUNCTION_P2SB,
+        PCI_REG_DIDVID, didvid);
+    if (NT_SUCCESS(status))
+        return resolve_visible_sbreg_bar(base);
+
+    if (!EXPERIMENTAL_HIDDEN_P2SB)
+        return status;
+
+    // Experimental path: fixed BDF, fixed offsets, no BAR writes.
+    // A failed HAL read alone does not prove that the bridge exists.
+    interrupts_disable();
+    new saved_address = io_in_dword(PCI_CONFIG_ADDRESS);
+    new raw_id = p2sb_raw_read(PCI_REG_DIDVID);
+    new control = p2sb_raw_read(PCI_REG_P2SBC);
+    new low = 0;
+    new high = 0;
+    new command = 0;
+    status = STATUS_DEVICE_NOT_READY;
+
+    // Only attempt when the control register is actually readable.
+    // Platforms returning all ones even for P2SBC remain unsupported.
+    if (raw_id == 0xFFFFFFFF && control != 0xFFFFFFFF
+        && ((control >>> 8) & P2SBC_HIDE_BYTE) != 0) {
+        new original = (control >>> 8) & 0xFF;
+        p2sb_raw_hide(original & ~P2SBC_HIDE_BYTE);
+        raw_id = p2sb_raw_read(PCI_REG_DIDVID);
+        if ((raw_id & 0xFFFF) == PCI_VENDOR_INTEL) {
+            low = p2sb_raw_read(PCI_REG_SBREG_BAR);
+            command = p2sb_raw_read(PCI_REG_COMMAND);
+            if ((low & 6) == 4)
+                high = p2sb_raw_read(PCI_REG_SBREG_BARH);
+            if (low != 0xFFFFFFFF && high != 0xFFFFFFFF
+                && command != 0xFFFFFFFF
+                && (command & PCI_COMMAND_MEMORY) != 0
+                && (low & 1) == 0 && ((low & 6) == 0 || (low & 6) == 4)) {
+                base = (high << 32) | (low & 0xFFFFFFF0);
+                if (base != 0 && (base & 0xFFFFFF) == 0)
+                    status = STATUS_SUCCESS;
+            }
+        }
+        p2sb_raw_hide(original);
+        if (p2sb_raw_read(PCI_REG_DIDVID) != 0xFFFFFFFF)
+            status = STATUS_ACCESS_DENIED;
+    }
+    io_out_dword(PCI_CONFIG_ADDRESS, saved_address);
+    interrupts_enable();
+    if (!NT_SUCCESS(status))
+        base = 0;
+    return status;
+}
+
 /// Resolve the physical register only after CPU/PCH validation and
-/// successful discovery of the actual BAR. Hidden P2SB fails closed.
+/// successful discovery of the actual BAR, including experimental hidden access.
 NTSTATUS:resolve_itssprc_address(&physical_address) {
     physical_address = 0;
     new expected_pcr_base;

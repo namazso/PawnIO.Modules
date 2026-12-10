@@ -110,7 +110,7 @@ stock NTSTATUS:ec_wait_ibf_clear() {
     for (new i = 0; i < EC_POLL_TRIES; i++) {
         if ((io_in_byte(EC_CMD_PORT) & EC_STS_IBF) == 0)
             return STATUS_SUCCESS;
-        microsleep(EC_POLL_US);
+        microsleep2(EC_POLL_US);
     }
     return STATUS_IO_TIMEOUT;
 }
@@ -119,7 +119,7 @@ stock NTSTATUS:ec_wait_obf_set() {
     for (new i = 0; i < EC_POLL_TRIES; i++) {
         if ((io_in_byte(EC_CMD_PORT) & EC_STS_OBF) != 0)
             return STATUS_SUCCESS;
-        microsleep(EC_POLL_US);
+        microsleep2(EC_POLL_US);
     }
     return STATUS_IO_TIMEOUT;
 }
@@ -165,8 +165,8 @@ stock NTSTATUS:ec_query(cmd, arg, &value) {
     return STATUS_SUCCESS;
 }
 
-/// Read a 16-bit fan value: high, low, then high again, retrying if the high
-/// byte changed in between.
+/// Read a 16-bit fan value: high, low, then high again. If the high byte moved
+/// by one, resolve the torn read from the low byte; otherwise retry.
 stock NTSTATUS:ec_read_fan(lo_index, hi_index, &rpm) {
     for (new attempt = 0; attempt < 3; attempt++) {
         new hi1 = 0, lo = 0, hi2 = 0;
@@ -181,6 +181,16 @@ stock NTSTATUS:ec_read_fan(lo_index, hi_index, &rpm) {
             return status;
         if (hi1 == hi2) {
             rpm = (hi1 << 8) | lo;
+            return STATUS_SUCCESS;
+        }
+        // The value crossed a 256 boundary during the read (the RPM jitters by
+        // a few hundred around its mean). lo was read in between: a high lo
+        // belongs below the boundary, a low lo above it.
+        if (hi1 - hi2 == 1 || hi2 - hi1 == 1) {
+            new hi = hi1 > hi2 ? hi1 : hi2;
+            if (lo >= 0x80)
+                hi--;
+            rpm = (hi << 8) | lo;
             return STATUS_SUCCESS;
         }
     }

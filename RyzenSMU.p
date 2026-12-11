@@ -266,6 +266,9 @@ new CodeName:g_code_name = CPU_Undefined;
 NTSTATUS:read_reg(addr, &data) {
     new NTSTATUS:status = STATUS_SUCCESS;
     if ((addr & 0xFFFFF000) == SMU_MMIO_SENTINEL){
+        if (!g_smu_mmio_va)
+            return STATUS_DEVICE_NOT_READY;
+            
         // Read Mmio
         new offset = addr & 0xFFF;
         if ((offset & 0x3) != 0 || offset + 4 > PAGE_SIZE)
@@ -285,6 +288,9 @@ NTSTATUS:read_reg(addr, &data) {
 NTSTATUS:write_reg(addr, data) {
     new NTSTATUS:status = STATUS_SUCCESS;
     if ((addr & 0xFFFFF000) == SMU_MMIO_SENTINEL){
+        if (!g_smu_mmio_va)
+            return STATUS_DEVICE_NOT_READY;
+            
         // Write Mmio
         new offset = addr & 0xFFF;
         if ((offset & 0x3) != 0 || offset + 4 > PAGE_SIZE)
@@ -891,7 +897,7 @@ NTSTATUS:main() {
     if (is_carrizo) {
         new NTSTATUS:map_status = locate_smu_xgmi_base();
         if (!NT_SUCCESS(map_status))
-            return map_status;
+            debug_print(''RyzenSMU: SMU MMIO unavailable (%x)\n'', _:map_status);
     }
 
     new didvid;

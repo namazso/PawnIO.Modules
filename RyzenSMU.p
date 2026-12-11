@@ -897,7 +897,7 @@ NTSTATUS:main() {
     if (is_carrizo) {
         new NTSTATUS:map_status = locate_smu_xgmi_base();
         if (!NT_SUCCESS(map_status))
-            debug_print("RyzenSMU: SMU MMIO unavailable (%x)\n", _:map_status);
+            debug_print(''RyzenSMU: SMU MMIO unavailable (%x)\n'', _:map_status);
     }
 
     new didvid;

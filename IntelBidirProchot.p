@@ -353,7 +353,9 @@ DEFINE_IOCTL_SIZED(ioctl_set_bidir_prochot, 1, 2) {
 /// Disable the CPU response to external PROCHOT and keep it disabled on unload.
 ///
 /// Same as ioctl_set_bidir_prochot with 0, but afterwards unloading the module
-/// intentionally preserves the disabled state. Firmware or a processor reset
+/// intentionally preserves the disabled state. That preservation stays in effect
+/// until ioctl_restore_bidir_prochot is called, even if ioctl_set_bidir_prochot
+/// is used in between. Firmware or a processor reset
 /// may initialize the MSR again, so callers that require this policy across
 /// boots must reapply it.
 ///
@@ -427,7 +429,8 @@ DEFINE_IOCTL_SIZED(ioctl_restore_bidir_prochot, 0, 2) {
 ///                  bit 1 = package PROCHOT still asserted, bit 2 = perf limit register readable,
 ///                  bit 3 = perf limit PROCHOT still asserted
 ///            [2] = number of processors where a selected core log was set before clearing
-///            [3] = number of processors where a selected package log was set before clearing
+///            [3] = number of times a selected package log was found set before clearing
+///                  (the package register is shared, so this is normally 1 per package, not per processor)
 /// @param out_size Must be 4
 /// @return An NTSTATUS
 /// @retval STATUS_INVALID_PARAMETER in[0] is zero or contains unknown bits

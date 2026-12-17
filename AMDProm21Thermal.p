@@ -2,11 +2,14 @@
 //  chipset temperature sensor exposed via the xHCI controller's
 //  vendor-specific MMIO registers.
 //  Copyright (C) 2026  TempMonitor project
+//  Copyright (C) 2026  Encidia (PCI power-state check, per-call mapping and
+//  index restore verification, adapted from pull request #186:
+//  https://github.com/namazso/PawnIO.Modules/pull/186)
 //
 //  This library is free software; you can redistribute it and/or
 //  modify it under the terms of the GNU Lesser General Public
-//  License as published by the Free Software Foundation; either
-//  version 2.1 of the License, or (at your option) any later version.
+//  License as published by the Free Software Foundation;
+//  version 2.1 of the License.
 //
 //  This library is distributed in the hope that it will be useful,
 //  but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -18,7 +21,7 @@
 //  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
 //  02110-1301  USA
 //
-//  SPDX-License-Identifier: LGPL-2.1-or-later
+//  SPDX-License-Identifier: LGPL-2.1-only
 
 //  Protocol facts, sourced from the Linux prom21-xhci driver and the final
 //  upstream match table (xhci-pci-prom21, kernel commit 29381088ac50, merged
@@ -40,12 +43,26 @@
 //    then read the data register: the low 8 bits are the raw reading.
 //  - The previous index value is saved and restored around every read
 //    (the index register is shared with other users, e.g. firmware).
+//  - The register pair is only valid while the controller is active (D0).
+//    The module checks the PCI power state and memory decoding on every
+//    sample, and maps only the 12-byte register window for that one call.
 //
-//  Client contract (cells are 8 bytes, -C64). An out value of 0 means the
-//  reading is unavailable, so the host does not need to interpret error codes:
+//  Client contract (cells are 8 bytes, -C64):
 //
 //    ioctl_get_count(in: -, out[1]: number of controllers found)
-//    ioctl_get_temp_raw(in[1]: controller index, out[1]: raw byte 1..255, 0 if unavailable)
+//    ioctl_get_temp_raw(in[1]: controller index, out[1]: raw byte 1..255)
+//
+//  ioctl_get_temp_raw only writes out[0] on STATUS_SUCCESS. It returns:
+//    STATUS_INVALID_PARAMETER  index out of range
+//    STATUS_DEVICE_NOT_READY   controller suspended / not in D0, memory
+//                              decoding off, or the power-management
+//                              capability is missing or malformed
+//    STATUS_RETRY              another client changed the index register
+//                              between our selector write and read-back; the
+//                              foreign value is left untouched
+//    STATUS_DEVICE_DATA_ERROR  the data register read back as bus fill or 0
+//    STATUS_IO_DEVICE_ERROR    the previous index value could not be restored
+//    other NTSTATUS            propagated PCI/MMIO access failures
 //
 //  Conversion to Celsius happens on the host (kept out of the module so that
 //  recalibration never requires a new signed release):
@@ -74,27 +91,41 @@
 #define DATA_REG_OFFSET 0x3008
 #define TEMP_SELECTOR 0x0001E520
 
-// The vendor registers live at 0x3000..0x3010, so a fixed 16 KiB window
-// always covers them regardless of the actual BAR length. Reads and writes
-// are confined to the two vendor registers, so mapping beyond the BAR's own
-// size is harmless.
-#define MAP_SIZE 0x4000
+// Only the 12 bytes holding the index register (0x0) and the data register
+// (0x8) are mapped, and only for the duration of one sample.
+#define SAMPLE_WINDOW_SIZE 12
+#define DATA_IN_WINDOW (DATA_REG_OFFSET - INDEX_REG_OFFSET)
+
+#define PCI_CLASS_XHCI 0x0C0330
 
 #define PCI_REG_VENDOR_DEVICE 0x00
 #define PCI_REG_COMMAND 0x04
-#define PCI_REG_BAR0 0x10
+#define PCI_REG_CLASS_REVISION 0x08
 #define PCI_REG_HEADER_TYPE 0x0E
+#define PCI_REG_BAR0 0x10
+#define PCI_REG_CAPABILITIES 0x34
 
 #define PCI_COMMAND_MEMORY 0x02
+#define PCI_STATUS_CAP_LIST 0x00100000   // status bit 20, read in the dword at 0x04
 #define PCI_HEADER_MULTIFUNCTION 0x80
 #define PCI_BAR_IO_SPACE 0x1
 #define PCI_BAR_TYPE_MASK 0x6
 #define PCI_BAR_TYPE_64BIT 0x4
 #define PCI_BAR_ADDR_MASK 0xFFFFFFF0
 
+#define PCI_CAP_ID_PM 0x01
+#define PCI_PM_CSR_POWER_MASK 0x3
+#define PCI_PM_D0 0x0
+#define PCI_CAP_MAX_WALK 48
+
+// BAR0 must cover the 0x3000 offset; PCI BAR sizes are powers of two, so any
+// usable BAR is at least 16 KiB and therefore aligned to 16 KiB.
+#define BAR_MIN_ALIGN 0x4000
+#define BAR_MIN_BASE 0x100000
+#define BAR_MAX_HIGH 0xFFFFF
+
 new g_bar[MAX_CONTROLLERS];
 new g_bdf[MAX_CONTROLLERS];
-new VA:g_va[MAX_CONTROLLERS];
 new g_count = 0;
 
 // Final upstream match table (xhci-pci-prom21, kernel commit 29381088ac50):
@@ -112,6 +143,7 @@ bool:is_prom21_xhci(device_id) {
 // Read the 64-bit memory base address of a BAR0 (offset 0x10, upper half at
 // 0x14 only when the BAR declares itself 64-bit). The 64-bit type field is
 // bits 2:1 of the low dword, so a 64-bit BAR reads 0x4 here, not 0x2.
+// Prefetchable BARs are not expected for this register block and are skipped.
 NTSTATUS:read_bar0(bus, device, function, &addr) {
     new bar_lo = 0;
     new NTSTATUS:status = pci_config_read_dword(bus, device, function, PCI_REG_BAR0, bar_lo);
@@ -125,18 +157,63 @@ NTSTATUS:read_bar0(bus, device, function, &addr) {
     if ((bar_lo & PCI_BAR_ADDR_MASK) == 0)  // not assigned by firmware
         return STATUS_NOT_FOUND;
 
+    // Low nibble: 0x0 = 32-bit non-prefetchable, 0x4 = 64-bit non-prefetchable.
+    // Prefetchable (prefetch bit 0x8) and reserved encodings are rejected.
+    new bar_type = bar_lo & 0xF;
+    if (bar_type != 0x0 && bar_type != PCI_BAR_TYPE_64BIT)
+        return STATUS_NOT_SUPPORTED;
+
     new bar_hi = 0;
-    if ((bar_lo & PCI_BAR_TYPE_MASK) == PCI_BAR_TYPE_64BIT) {
+    if (bar_type == PCI_BAR_TYPE_64BIT) {
         status = pci_config_read_dword(bus, device, function, PCI_REG_BAR0 + 4, bar_hi);
         if (!NT_SUCCESS(status))
             return status;
+        // Keep the address in the positive 64-bit range and reject absurd
+        // values that cannot be a real memory BAR.
+        if (bar_hi > BAR_MAX_HIGH)
+            return STATUS_NOT_SUPPORTED;
     }
 
     // Keep the upper dword: masking the combined address with the BAR-low mask
     // would silently truncate a 64-bit BAR to the low 32 bits and map an
     // unrelated physical range.
-    addr = ((bar_hi & 0xFFFFFFFF) << 32) | (bar_lo & PCI_BAR_ADDR_MASK);
-    return addr == 0 ? STATUS_NOT_FOUND : STATUS_SUCCESS;
+    addr = (bar_hi << 32) | (bar_lo & PCI_BAR_ADDR_MASK);
+    if (addr < BAR_MIN_BASE || (addr & (BAR_MIN_ALIGN - 1)) != 0 || addr == 0xFFFFC000)
+        return STATUS_INVALID_DEVICE_STATE;
+    return STATUS_SUCCESS;
+}
+
+// Walk the conventional PCI capability list, reject broken chains, and
+// require a power-management capability reporting D0. Never force a resume.
+NTSTATUS:check_power(bus, device, function) {
+    new link = 0;
+    new NTSTATUS:status = pci_config_read_byte(bus, device, function, PCI_REG_CAPABILITIES, link);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    for (new count = 0; count < PCI_CAP_MAX_WALK; ++count) {
+        if (link < 0x40 || link > 0xFC || (link & 3) != 0)
+            return STATUS_DEVICE_NOT_READY;
+
+        new cap = 0;
+        status = pci_config_read_word(bus, device, function, link, cap);
+        if (!NT_SUCCESS(status))
+            return status;
+
+        if ((cap & 0xFF) == PCI_CAP_ID_PM) {
+            if (link > 0xF8)
+                return STATUS_DEVICE_NOT_READY;
+            new pmcsr = 0;
+            status = pci_config_read_word(bus, device, function, link + 4, pmcsr);
+            if (!NT_SUCCESS(status))
+                return status;
+            if ((pmcsr & PCI_PM_CSR_POWER_MASK) != PCI_PM_D0)
+                return STATUS_DEVICE_NOT_READY;
+            return STATUS_SUCCESS;
+        }
+        link = (cap >>> 8) & 0xFF;
+    }
+    return STATUS_DEVICE_NOT_READY;
 }
 
 NTSTATUS:scan_controllers() {
@@ -170,10 +247,22 @@ NTSTATUS:scan_controllers() {
                 if (!is_prom21_xhci(device_id))
                     continue;
 
+                // Only normal-header USB xHCI functions carry the register block.
+                new class_rev = 0;
+                status = pci_config_read_dword(bus, device, function, PCI_REG_CLASS_REVISION, class_rev);
+                if (!NT_SUCCESS(status))
+                    continue;
+                if ((class_rev >>> 8) != PCI_CLASS_XHCI)
+                    continue;
+                new fn_header = 0;
+                status = pci_config_read_byte(bus, device, function, PCI_REG_HEADER_TYPE, fn_header);
+                if (!NT_SUCCESS(status))
+                    continue;
+                if ((fn_header & 0x7F) != 0)
+                    continue;
+
                 new addr = 0;
                 if (!NT_SUCCESS(read_bar0(bus, device, function, addr)))
-                    continue;
-                if (addr == 0)
                     continue;
 
                 if (g_count >= MAX_CONTROLLERS)
@@ -203,12 +292,12 @@ NTSTATUS:main() {
     if (g_count == 0)
         return STATUS_NOT_SUPPORTED;
 
+    // Nothing is mapped at load; the BDF and BAR0 are logged for diagnostics.
+    // A controller that is suspended at load can still be found here and will
+    // simply report STATUS_DEVICE_NOT_READY until it is active again.
     for (new i = 0; i < g_count; ++i) {
-        g_va[i] = io_space_map(g_bar[i], MAP_SIZE);
-        // A failed mapping only affects that controller (g_va stays NULL),
-        // it does not take down the whole module.
-        debug_print(''AMDProm21Thermal: controller %d BDF %x BAR0 0x%x mapped %d\n'',
-            i, g_bdf[i], g_bar[i], _:(g_va[i] != NULL));
+        debug_print(''AMDProm21Thermal: controller %d BDF %x BAR0 0x%x_%x\n'',
+            i, g_bdf[i], (g_bar[i] >>> 32) & 0xFFFFFFFF, g_bar[i] & 0xFFFFFFFF);
     }
 
     return STATUS_SUCCESS;
@@ -226,75 +315,115 @@ DEFINE_IOCTL_SIZED(ioctl_get_count, 0, 1) {
     return STATUS_SUCCESS;
 }
 
-/// Raw temperature reading of one controller (low 8 bits).
-///
-/// Protocol per read: save index -> write selector -> read data -> restore.
-/// The register pair is only valid while the xHCI function is active, so a
-/// suspended controller yields 0 rather than a reading.
-/// @param in [0] = controller index
-/// @param in_size Must be 1
-/// @param out [0] = raw byte 1..255, 0 when the reading is unavailable
-///            (controller suspended, function disabled, or invalid data)
-/// @param out_size Must be 1
-/// @return STATUS_SUCCESS on a valid reading, STATUS_INVALID_PARAMETER for an
-///         out of range index, or STATUS_DEVICE_NOT_READY when the controller
-///         cannot be read
-/// @note Consumers must convert the raw value on the host side.
-DEFINE_IOCTL_SIZED(ioctl_get_temp_raw, 1, 1) {
-    new index = in[0];
-    if (index < 0 || index >= MAX_CONTROLLERS)
-        return STATUS_INVALID_PARAMETER;
-    if (g_va[index] == NULL)
+// Sample one 12-byte register window (index at +0, data at +8). The index
+// register is shared, so the previous value is restored even when the data
+// read fails. If another client changed the index while we sampled, its value
+// is left alone and STATUS_RETRY is returned.
+NTSTATUS:sample(VA:window, &raw) {
+    new saved = 0;
+    new NTSTATUS:status = virtual_read_dword(window, saved);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (saved == 0xFFFFFFFF)
         return STATUS_DEVICE_NOT_READY;
 
-    // The register pair is only valid while the xHCI function is active: the
-    // kernel driver refuses to read from a suspended parent for the same
-    // reason. Memory decoding off means D3 (or an otherwise disabled
-    // function), where the BAR reads back as bus fill.
-    new bdf = g_bdf[index];
-    new command = 0;
-    new NTSTATUS:status = pci_config_read_word(
-        (bdf >> 16) & 0xFF, (bdf >> 8) & 0xFF, bdf & 0xFF, PCI_REG_COMMAND, command);
-    if (!NT_SUCCESS(status))
-        return status;
-    if ((command & PCI_COMMAND_MEMORY) == 0)
-        return STATUS_DEVICE_NOT_READY;
-
-    new previous = 0;
-    status = virtual_read_dword(g_va[index] + INDEX_REG_OFFSET, previous);
-    if (!NT_SUCCESS(status))
-        return status;
-
-    status = virtual_write_dword(g_va[index] + INDEX_REG_OFFSET, TEMP_SELECTOR);
-    if (!NT_SUCCESS(status))
-        return status;
+    if (saved != TEMP_SELECTOR) {
+        status = virtual_write_dword(window, TEMP_SELECTOR);
+        if (!NT_SUCCESS(status))
+            return status;
+    }
 
     new data = 0;
-    status = virtual_read_dword(g_va[index] + DATA_REG_OFFSET, data);
+    new NTSTATUS:data_status = virtual_read_dword(window + DATA_IN_WINDOW, data);
 
-    // Restore the previous index value (driver discipline: the index register
-    // is a shared resource, every read sequence must restore it).
-    virtual_write_dword(g_va[index] + INDEX_REG_OFFSET, previous);
+    new observed = 0;
+    new NTSTATUS:check = virtual_read_dword(window, observed);
+    if (NT_SUCCESS(check) && observed != TEMP_SELECTOR)
+        return STATUS_RETRY;
 
-    if (!NT_SUCCESS(status))
-        return status;
+    if (saved != TEMP_SELECTOR) {
+        new NTSTATUS:restore = virtual_write_dword(window, saved);
+        if (!NT_SUCCESS(restore))
+            return STATUS_IO_DEVICE_ERROR;
+        restore = virtual_read_dword(window, observed);
+        if (!NT_SUCCESS(restore) || observed != saved)
+            return STATUS_IO_DEVICE_ERROR;
+    }
+
+    if (!NT_SUCCESS(check))
+        return check;
+    if (!NT_SUCCESS(data_status))
+        return data_status;
 
     // An unresponsive function returns all ones. Converting those low 8 bits
     // would yield 255, i.e. a plausible-looking 152.6 C.
-    if ((data & 0xFFFFFFFF) == 0xFFFFFFFF)
-        out[0] = 0;
-    else
-        out[0] = data & 0xFF;
-
+    if (data == 0xFFFFFFFF)
+        return STATUS_DEVICE_DATA_ERROR;
+    raw = data & 0xFF;
+    if (raw == 0)
+        return STATUS_DEVICE_DATA_ERROR;
     return STATUS_SUCCESS;
 }
 
-public NTSTATUS:unload() {
-    for (new i = 0; i < MAX_CONTROLLERS; ++i) {
-        if (g_va[i] != NULL) {
-            io_space_unmap(g_va[i], MAP_SIZE);
-            g_va[i] = NULL;
-        }
-    }
+/// Raw temperature reading of one controller (low 8 bits).
+///
+/// Protocol per read: verify the device is active -> map the 12-byte register
+/// window -> save index -> write selector -> read data -> restore and verify
+/// index -> unmap. The register pair is only valid while the xHCI function is
+/// in D0; a suspended controller is reported as STATUS_DEVICE_NOT_READY and
+/// is never woken.
+/// @param in [0] = controller index from ioctl_get_count
+/// @param in_size Must be 1
+/// @param out [0] = raw byte 1..255, written only on STATUS_SUCCESS
+/// @param out_size Must be 1
+/// @return STATUS_SUCCESS on a valid reading; STATUS_INVALID_PARAMETER for an
+///         out of range index; STATUS_DEVICE_NOT_READY when the controller is
+///         suspended or disabled; STATUS_RETRY when another client changed the
+///         index register during the read; STATUS_DEVICE_DATA_ERROR when the
+///         data register read back as bus fill or 0; STATUS_IO_DEVICE_ERROR
+///         when the previous index value could not be restored; or another
+///         NTSTATUS from the underlying PCI/MMIO access
+/// @note Consumers must convert the raw value on the host side. Hold the
+///       global Access_PCI mutex around calls to coordinate with other
+///       PCI-touching clients; the D0 check is a snapshot and does not hold a
+///       runtime power reference.
+DEFINE_IOCTL_SIZED(ioctl_get_temp_raw, 1, 1) {
+    new index = in[0];
+    if (index < 0 || index >= g_count)
+        return STATUS_INVALID_PARAMETER;
+
+    new bdf = g_bdf[index];
+    new bus = (bdf >> 16) & 0xFF;
+    new device = (bdf >> 8) & 0xFF;
+    new function = bdf & 0xFF;
+
+    // Re-validate config space on every sample: the device may have been
+    // disabled, powered down or moved into D3 since load.
+    new command = 0;
+    new NTSTATUS:status = pci_config_read_dword(
+        bus, device, function, PCI_REG_COMMAND, command);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (command == 0xFFFFFFFF)
+        return STATUS_DEVICE_NOT_READY;
+    if ((command & (PCI_STATUS_CAP_LIST | PCI_COMMAND_MEMORY)) != (PCI_STATUS_CAP_LIST | PCI_COMMAND_MEMORY))
+        return STATUS_DEVICE_NOT_READY;
+
+    status = check_power(bus, device, function);
+    if (!NT_SUCCESS(status))
+        return status;
+
+    new VA:window = io_space_map(g_bar[index] + INDEX_REG_OFFSET, SAMPLE_WINDOW_SIZE);
+    if (window == NULL)
+        return STATUS_INSUFFICIENT_RESOURCES;
+
+    new raw = 0;
+    status = sample(window, raw);
+    io_space_unmap(window, SAMPLE_WINDOW_SIZE);
+
+    if (!NT_SUCCESS(status))
+        return status;
+
+    out[0] = raw;
     return STATUS_SUCCESS;
 }

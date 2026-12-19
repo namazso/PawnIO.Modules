@@ -18,8 +18,8 @@
 //  This module maps that window and performs the SMC request/response
 //  handshake in kernel mode, exposing only SMC read / get-key / write
 //  operations - never raw physical memory access. Writes are further
-//  restricted to fan-control keys so the module can't be used to poke
-//  arbitrary SMC state.
+//  restricted to fan-control keys and the battery charge limit (BCLM) so the
+//  module can't be used to poke arbitrary SMC state.
 //
 //  Register layout, access widths and protocol mirror the Linux T2 applesmc
 //  driver (MCMrARM/mbp2018-etc, applesmc_t2_kmod.c): control registers are
@@ -68,6 +68,10 @@
 // Minimum LDKN protocol version that supports the MMIO interface. Apple's own
 // driver and the Linux port both gate on this.
 #define SMC_MIN_LDKN        2
+
+// "BCLM" (battery charge level max) packed little-endian.
+#define SMC_KEY_BCLM        0x4D4C4342
+#define SMC_MIN_CHARGE_LIMIT 20
 
 new VA:g_smc_va = NULL;
 
@@ -211,11 +215,11 @@ bool:is_allowed_write(key) {
     return false;
 }
 
+// Callers must validate the key first: ioctl_smc_write uses is_allowed_write,
+// ioctl_smc_set_charge_limit only ever passes BCLM.
 NTSTATUS:smc_write_op(key, len, data[SMC_MAX_DATA]) {
     if (len < 0 || len > SMC_MAX_DATA)
         return STATUS_INVALID_PARAMETER;
-    if (!is_allowed_write(key))
-        return STATUS_ACCESS_DENIED;
 
     smc_clear_status();
     virtual_write_dword(g_smc_va + SMC_KEY_NAME, key);
@@ -284,11 +288,43 @@ DEFINE_IOCTL_SIZED(ioctl_smc_write, 34, 0) {
     if (len < 0 || len > SMC_MAX_DATA)
         return STATUS_INVALID_PARAMETER;
 
+    if (!is_allowed_write(key))
+        return STATUS_ACCESS_DENIED;
+
     new data[SMC_MAX_DATA];
     for (new i = 0; i < SMC_MAX_DATA; i++)
         data[i] = in[2 + i];
 
     return smc_write_op(key, len, data);
+}
+
+/// Set the battery charge limit (SMC key BCLM, ui8, percent).
+///
+/// Writes that one key only. The SMC enforces the limit itself.
+///
+/// @param in [0] = limit in percent (20..100, 100 = no limit)
+/// @param in_size Must be 1
+/// @param out_size Must be 0
+/// @return An NTSTATUS
+DEFINE_IOCTL_SIZED(ioctl_smc_set_charge_limit, 1, 0) {
+    if (g_smc_va == NULL)
+        return STATUS_DEVICE_NOT_READY;
+
+    new limit = in[0];
+    if (limit < SMC_MIN_CHARGE_LIMIT || limit > 100)
+        return STATUS_INVALID_PARAMETER;
+
+    // BCLM must exist and be one byte wide on this machine.
+    new info[SMC_MAX_DATA];
+    new NTSTATUS:st = smc_read_op(SMC_GET_TYPE_CMD, SMC_KEY_BCLM, 6, info);
+    if (!NT_SUCCESS(st))
+        return st;
+    if (info[0] != 1)
+        return STATUS_NOT_SUPPORTED;
+
+    new data[SMC_MAX_DATA];
+    data[0] = limit;
+    return smc_write_op(SMC_KEY_BCLM, 1, data);
 }
 
 NTSTATUS:smc_reject() {

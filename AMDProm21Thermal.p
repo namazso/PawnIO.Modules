@@ -44,8 +44,8 @@
 //  - The previous index value is saved and restored around every read
 //    (the index register is shared with other users, e.g. firmware).
 //  - The register pair is only valid while the controller is active (D0).
-//    The module checks the PCI power state and memory decoding on every
-//    sample, and maps only the 12-byte register window for that one call.
+//    The module checks power state, memory decoding and the BAR0 base on
+//    every sample, and maps only the 12-byte window for that one call.
 //
 //  Client contract (cells are 8 bytes, -C64):
 //
@@ -57,6 +57,9 @@
 //    STATUS_DEVICE_NOT_READY   controller suspended / not in D0, memory
 //                              decoding off, or the power-management
 //                              capability is missing or malformed
+//    STATUS_DEVICE_CONFIGURATION_ERROR
+//                              BAR0 moved since discovery. Reload the module
+//                              to rescan if the change persists.
 //    STATUS_RETRY              another client changed the index register
 //                              between our selector write and read-back; the
 //                              foreign value is left untouched
@@ -367,18 +370,18 @@ NTSTATUS:sample(VA:window, &raw) {
 
 /// Raw temperature reading of one controller (low 8 bits).
 ///
-/// Protocol per read: verify the device is active -> map the 12-byte register
-/// window -> save index -> write selector -> read data -> restore and verify
-/// index -> unmap. The register pair is only valid while the xHCI function is
-/// in D0; a suspended controller is reported as STATUS_DEVICE_NOT_READY and
-/// is never woken.
+/// Protocol per read: verify the device is active and BAR0 still matches ->
+/// map the 12-byte register window -> save index -> write selector -> read
+/// data -> restore and verify index -> unmap. The register pair is only valid
+/// in D0. A suspended controller is never woken.
 /// @param in [0] = controller index from ioctl_get_count
 /// @param in_size Must be 1
 /// @param out [0] = raw byte 1..255, written only on STATUS_SUCCESS
 /// @param out_size Must be 1
 /// @return STATUS_SUCCESS on a valid reading; STATUS_INVALID_PARAMETER for an
 ///         out of range index; STATUS_DEVICE_NOT_READY when the controller is
-///         suspended or disabled; STATUS_RETRY when another client changed the
+///         suspended or disabled; STATUS_DEVICE_CONFIGURATION_ERROR if BAR0
+///         moved since discovery; STATUS_RETRY when another client changed the
 ///         index register during the read; STATUS_DEVICE_DATA_ERROR when the
 ///         data register read back as bus fill or 0; STATUS_IO_DEVICE_ERROR
 ///         when the previous index value could not be restored; or another
@@ -413,7 +416,16 @@ DEFINE_IOCTL_SIZED(ioctl_get_temp_raw, 1, 1) {
     if (!NT_SUCCESS(status))
         return status;
 
-    new VA:window = io_space_map(g_bar[index] + INDEX_REG_OFFSET, SAMPLE_WINDOW_SIZE);
+    // Resource rebalancing can move BAR0 even when the controller is in D0.
+    // This is a snapshot. Never follow a new base without rediscovery.
+    new addr = 0;
+    status = read_bar0(bus, device, function, addr);
+    if (!NT_SUCCESS(status))
+        return status;
+    if (addr != g_bar[index])
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+
+    new VA:window = io_space_map(addr + INDEX_REG_OFFSET, SAMPLE_WINDOW_SIZE);
     if (window == NULL)
         return STATUS_INSUFFICIENT_RESOURCES;
 

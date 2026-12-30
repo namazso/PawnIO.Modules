@@ -117,6 +117,91 @@ DEFINE_IOCTL_SIZED(ioctl_channel_snapshot, 2, 9)
     return STATUS_SUCCESS;
 }
 
+// E5 v3 vol. 2 sections 2.1.13-15. Segment 0 serves CH0/1.
+// Never change the control register. Require TSOD device type, clock released,
+// writes disabled, no reset/start/polling and no reserved slots.
+#define TSOD_CONTROL_MASK 0xFC000788
+#define TSOD_CONTROL_IDLE 0x3C000000
+#define SMB_TRIGGER 0x80000000
+#define SMB_VALID 0x80000000
+#define SMB_BUSY 0x10000000
+#define SMB_ERROR 0x20000000
+
+static tsod_read(dev, sa, ctrl)
+{
+    // Leave pointer-mode access alone. Only issue a word read of the JEDEC
+    // ambient temperature register. Neither the command nor data is caller supplied.
+    new prev = read_cfg(imc_bus, dev, 0, 0x184);
+    if ((prev & 0xC0000000) || read_cfg(imc_bus, dev, 0, 0x188) != ctrl)
+        return -1;
+    new stat = read_cfg(imc_bus, dev, 0, 0x180);
+    if (stat & (SMB_ERROR | SMB_BUSY))
+        return -1;
+    new cmd = 0x20050000 | (sa << 24);
+    if (!NT_SUCCESS(pci_config_write_dword(imc_bus, dev, 0, 0x184, SMB_TRIGGER | cmd)))
+        return -1;
+
+    // RDO can still refer to the previous transaction. Require a transition.
+    new started = 0;
+    // Bound PCI traffic. A Windows timer sleep can let another poll overwrite
+    // RDATA before we resume, even if our command register is unchanged.
+    for (new i = 0; i < 256; i++) {
+        stat = read_cfg(imc_bus, dev, 0, 0x180);
+        if (stat & SMB_ERROR)
+            return -1;
+        if ((stat & SMB_BUSY) || !(stat & SMB_VALID)) {
+            started = 1;
+        } else if (started) {
+            if (read_cfg(imc_bus, dev, 0, 0x184) != cmd
+                || read_cfg(imc_bus, dev, 0, 0x188) != ctrl)
+                return -1;
+            return stat & 0xFFFF;
+        }
+    }
+    return -1;
+}
+
+/// Read TSOD words on a verified DDR3 channel. Caller holds SMBus and PCI locks.
+/// @param in Controller and channel (0 or 1) from ioctl_topology.
+/// @param out Three JEDEC temperature words in host order, -1 when unavailable.
+/// @return STATUS_SUCCESS, STATUS_INVALID_PARAMETER or STATUS_NO_SUCH_DEVICE.
+DEFINE_IOCTL_SIZED(ioctl_tsod_channel, 2, 3)
+{
+    new mc = in[0];
+    new ch = in[1];
+    if (mc < 0 || mc >= sizeof channels || ch < 0 || ch > 1
+        || !(channels[mc] & (1 << ch)))
+        return STATUS_INVALID_PARAMETER;
+    if (!channel_matches(mc, ch))
+        return STATUS_NO_SUCH_DEVICE;
+    for (new i = 0; i < 3; i++)
+        out[i] = -1;
+    new dev = 19 + 3 * mc;
+    new ctrl = read_cfg(imc_bus, dev, 0, 0x188);
+    if ((ctrl & TSOD_CONTROL_MASK) != TSOD_CONTROL_IDLE)
+        return STATUS_SUCCESS;
+    new cfg = read_cfg(imc_bus, dev + 1, ch, 0x108);
+    if (cfg == -1 || !(cfg & (1 << 29)))
+        return STATUS_SUCCESS;
+    new present = 0;
+    for (new i = 0; i < 3; i++) {
+        new mtr = read_cfg(imc_bus, dev, ch + 2, 0x80 + i * 4);
+        if (mtr == -1 || (mtr & 0x104000) == 0x104000)
+            return STATUS_SUCCESS;
+        if (mtr & 0x4000)
+            present |= 1 << i;
+    }
+    for (new i = 0; i < 3; i++) {
+        new sa = ch * 4 + i;
+        if ((present & (1 << i)) && (ctrl & (1 << sa))) {
+            out[i] = tsod_read(dev, sa, ctrl);
+            if (out[i] == -1)
+                break;
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
 NTSTATUS:main()
 {
     if (get_arch() != ARCH_X64 || get_cpu_vendor() != CpuVendor_Intel)

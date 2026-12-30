@@ -709,15 +709,19 @@ DEFINE_IOCTL(ioctl_read_pm_table) {
             
             // 1. Read first DWORD (lo 32 QWORD)
             status = write_reg(SMU_SRBM_XGMI_PORT_IND, g_table_base + idx_low);
-            if (NT_SUCCESS(status)) {
-                status = read_reg(SMU_SRBM_XGMI_PORT_DATA, data_low);
-            }
+            if (!NT_SUCCESS(status))
+                return status;
+            status = read_reg(SMU_SRBM_XGMI_PORT_DATA, data_low);
+            if (!NT_SUCCESS(status))
+                return status;
 
             // 2. Read second DWORD (hi 32 QWORD)
             status = write_reg(SMU_SRBM_XGMI_PORT_IND, g_table_base + idx_high);
-            if (NT_SUCCESS(status)) {
-                status = read_reg(SMU_SRBM_XGMI_PORT_DATA, data_high);
-            }
+            if (!NT_SUCCESS(status))
+                return status;
+            status = read_reg(SMU_SRBM_XGMI_PORT_DATA, data_high);
+            if (!NT_SUCCESS(status))
+                return status;
 
             // 3. Pack DWORDs to QWORD cell
             out[i] = (data_low & 0xFFFFFFFF) | ((data_high & 0xFFFFFFFF) << 32);

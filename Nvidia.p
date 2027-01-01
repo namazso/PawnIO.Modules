@@ -35,7 +35,11 @@
 #define NV_PMC_BOOT_0              0x000000
 #define NV_PMC_BOOT_0_SIZE         0x04
 #define NV_PMC_BOOT_0_CHIP_SHIFT   20
-#define NV_PMC_BOOT_0_CHIP_MASK    0xFFF
+// BOOT_0 chip ID uses implementation 23:20, low architecture 28:24,
+// and high architecture bit 8. Bits 31:29 are not part of the ID.
+// See NVIDIA nv_ref.h, decodePmcBoot0Architecture.
+#define NV_PMC_BOOT_0_CHIP_MASK    0x1FF
+#define NV_PMC_BOOT_0_ARCH_MSB     8
 #define NV_PMC_BOOT_0_GB202        0x1B2
 #define NV_PMC_BOOT_0_GB203        0x1B3
 #define NV_PMC_BOOT_0_GB205        0x1B5
@@ -139,7 +143,8 @@ NTSTATUS:read_gpu_chip(bar0, &chip) {
     if (!NT_SUCCESS(status))
         return status;
 
-    chip = (boot0 >> NV_PMC_BOOT_0_CHIP_SHIFT) & NV_PMC_BOOT_0_CHIP_MASK;
+    chip = (boot0 >>> NV_PMC_BOOT_0_CHIP_SHIFT) & NV_PMC_BOOT_0_CHIP_MASK;
+    chip |= ((boot0 >>> NV_PMC_BOOT_0_ARCH_MSB) & 1) << 9;
     return STATUS_SUCCESS;
 }
 
